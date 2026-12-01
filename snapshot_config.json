@@ -1,0 +1,20 @@
+{
+  "device": 0,
+  "backend": "default",
+  "timeout_seconds": 8.0,
+  "startup_wait_seconds": 20.0,
+  "frames": 5,
+  "warmup_frames": 3,
+  "settle_seconds": 0.3,
+  "distance_tolerance_cm": 2.0,
+  "min_distance_cm": 5.0,
+  "max_distance_cm": 60.0,
+  "target_point": [
+    0.5,
+    0.45
+  ],
+  "target_alignment_confirmed": false,
+  "calibration": null,
+  "pan_deg": 90.0,
+  "tilt_deg": 90.0
+}
