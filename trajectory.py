@@ -153,6 +153,8 @@ class TrajectoryReturn:
         self.observed_runtime = 0.0
         self.follow_observation_seconds = navigator.config.bypass_observation_seconds
         self.pending_phase = None
+        self.cross_pulses = []
+        self.rollback_free = set()
 
     def start(self, scan=None, retry=False):
         n = self.nav
@@ -165,6 +167,7 @@ class TrajectoryReturn:
             extra = n.config.return_extra_pulses * n.config.step_seconds
             if extra:
                 n.path.lateral_target_seconds = -math.copysign(extra, n.path.lateral_seconds)
+        self.cross_pulses.clear()
         self.follow_started = n.hardware.forward_runtime_seconds()
         self.observed_runtime = self.follow_started
         self.follow_observation_seconds = n.observation_interval_for(scan)
@@ -191,6 +194,8 @@ class TrajectoryReturn:
             return True
         n.turn_towards(target, scan, "returning_to_trajectory")
         if n.phase == "waiting":
+            if n.ir_assist and phase in ("trajectory_restore", "trajectory_back_out"):
+                return n.halt(n.waiting_reason)
             resume = "trajectory_back_out" if phase == "trajectory_align" else phase
             return self.wait(resume, n.waiting_reason)
         return True
@@ -208,10 +213,58 @@ class TrajectoryReturn:
         n.emit("trajectory_cross_corridor", clear=clear, **details)
         return clear, details
 
+    def confirmed_blocked(self):
+        n = self.nav
+        both = {"left", "right"}
+        free = n.hardware.available_turn_sides()
+        if free == both:
+            return set()
+        n.hardware.brake("return_ir_recheck")
+        n.hardware.wait_for_retry(n.config.sample_interval_seconds)
+        return both - n.hardware.available_turn_sides()
+
+    def cancel_cross(self, reason, blocked):
+        n = self.nav
+        n.hardware.brake(reason)
+        self.rollback_free = {"left", "right"} - blocked
+        n.phase = "trajectory_rollback"
+        n.emit("return_rollback_start", reason=reason, blocked=sorted(blocked),
+               pulses=len(self.cross_pulses), **n.path.details())
+        return True
+
+    def rollback_tick(self):
+        n = self.nav
+        free = n.hardware.available_turn_sides()
+        if self.rollback_free - free:
+            return n.halt("rollback_new_ir_obstacle")
+        self.rollback_free = free
+        if not self.cross_pulses:
+            if free != {"left", "right"}:
+                return n.halt("rollback_rotation_ir_blocked")
+            n.emit("return_rollback_complete", **n.path.details())
+            n.phase = "trajectory_back_out"
+            return True
+        requested = self.cross_pulses[-1]
+        elapsed = n.hardware.reverse_step(requested)
+        if not isinstance(elapsed, (float, int)) or not math.isfinite(elapsed) or elapsed <= 0:
+            return n.halt("rollback_duration_unknown")
+        self.cross_pulses.pop()
+        n.path.range_anchor = None
+        n.path.lateral_seconds -= elapsed * math.sin(math.radians(n.heading))
+        n.path.forward_seconds -= elapsed * math.cos(math.radians(n.heading))
+        n.path.segments.append({"kind": "reverse", "heading_deg": n.heading, "motor_seconds": elapsed})
+        n.emit("return_rollback_step", requested_seconds=requested, actual_seconds=elapsed,
+               remaining_pulses=len(self.cross_pulses), **n.path.details())
+        return True
+
     def tick(self):
         from navigation import route_clearance, scan_valid
 
         n = self.nav
+        if n.phase == "trajectory_rollback":
+            if not n.heading_known or abs(n.heading) != 90:
+                return n.halt("rollback_heading_unknown")
+            return self.rollback_tick()
         if n.phase == "trajectory_wait":
             n.hardware.wait_for_retry(n.config.retry_pause_seconds)
             n.phase = self.pending_phase
@@ -244,6 +297,10 @@ class TrajectoryReturn:
             n.hardware.advance(min(n.config.forward_interval(front), max(1e-6, min(until_probe, until_scan))))
             return True
         if n.phase == "trajectory_cross":
+            if n.ir_assist:
+                blocked = self.confirmed_blocked()
+                if blocked:
+                    return self.cancel_cross("cross_ir_blocked", blocked)
             lateral_error = n.path.lateral_error_seconds
             remaining = abs(lateral_error)
             target = -90 if lateral_error > 0 else 90
@@ -257,8 +314,14 @@ class TrajectoryReturn:
             if n.hardware.forward_runtime_seconds() - self.observed_runtime >= n.config.bypass_observation_seconds:
                 scan = n.scan()
                 self.observed_runtime = n.hardware.forward_runtime_seconds()
+                if n.ir_assist and not scan_valid(scan, n.config):
+                    scan = n.scan()
+                    if not scan_valid(scan, n.config):
+                        return n.halt("invalid_trajectory_scan")
                 clear, details = self.cross_clearance(scan)
                 if not clear:
+                    if n.ir_assist:
+                        return self.cancel_cross(details["reason"], set())
                     return self.wait("trajectory_back_out", details["reason"])
             lateral_error = n.path.lateral_error_seconds
             remaining = abs(lateral_error)
@@ -268,16 +331,32 @@ class TrajectoryReturn:
                 return True
             front = n.hardware.front_distance()
             n.update_progress()
+            if n.ir_assist and front is None:
+                front = n.hardware.front_distance()
+                if front is None:
+                    return n.halt("invalid_front_measurement")
             if front is None or front <= n.config.forward_threshold():
+                if n.ir_assist:
+                    return self.cancel_cross("trajectory_cross_obstacle", set())
                 return self.wait("trajectory_cross" if front is None else "trajectory_back_out", "invalid_front_measurement" if front is None else "trajectory_cross_obstacle")
+            before = n.hardware.forward_runtime_seconds() if n.ir_assist else None
             try:
                 n.hardware.advance(min(n.config.step_seconds, remaining))
             finally:
                 n.hardware.brake("trajectory_cross_step")
                 n.update_progress()
+            if n.ir_assist:
+                duration = n.hardware.forward_runtime_seconds() - before
+                if not 0 < duration <= 0.5:
+                    return n.halt("cross_duration_unknown")
+                self.cross_pulses.append(duration)
             return True
         phase = n.phase
         scan = n.scan()
+        if n.ir_assist and not scan_valid(scan, n.config):
+            scan = n.scan()
+            if not scan_valid(scan, n.config):
+                return n.halt("invalid_trajectory_scan")
         if not scan_valid(scan, n.config):
             return self.wait(phase, "invalid_trajectory_scan")
         if phase == "trajectory_align":
@@ -287,7 +366,20 @@ class TrajectoryReturn:
                 return True
             target = -90 if lateral_error > 0 else 90
             if abs(n.heading - target) > 0.01:
+                if n.ir_assist:
+                    side = "left" if target < 0 else "right"
+                    if side not in n.hardware.available_turn_sides():
+                        n.emit("return_ir_veto", side=side, heading_deg=n.heading)
+                        if n.heading == 0:
+                            return self.start(scan, retry=True)
+                        n.phase = "trajectory_back_out"
+                        return True
                 return self.turn(target, scan, phase)
+            self.cross_pulses.clear()
+            if n.ir_assist:
+                blocked = self.confirmed_blocked()
+                if blocked:
+                    return self.cancel_cross("cross_ir_blocked", blocked)
             clear, details = self.cross_clearance(scan)
             if not clear:
                 n.phase = "trajectory_back_out"
@@ -298,6 +390,16 @@ class TrajectoryReturn:
             return True
         if phase in ("trajectory_back_out", "trajectory_restore"):
             if abs(n.heading) > 0.01:
+                if n.ir_assist and phase == "trajectory_back_out":
+                    turn_side = "left" if n.heading > 0 else "right"
+                    if turn_side not in n.hardware.available_turn_sides():
+                        return n.halt("back_out_rotation_ir_blocked")
+                if n.ir_assist and phase == "trajectory_restore":
+                    blocked = self.confirmed_blocked()
+                    if blocked:
+                        if abs(n.heading) == 90:
+                            return self.cancel_cross("restore_ir_blocked", blocked)
+                        return n.halt("restore_ir_blocked")
                 return self.turn(0, scan, phase)
             if phase == "trajectory_back_out":
                 return self.start(scan, retry=True)

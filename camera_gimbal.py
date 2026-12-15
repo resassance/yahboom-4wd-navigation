@@ -5,7 +5,7 @@ CAMERA_PINS = {'pan': 11, 'tilt': 9}
 
 
 def validate_pose(pan, tilt):
-    for name, value, minimum in (('pan', pan, 0), ('tilt', tilt, 45)):
+    for name, value, minimum in (('pan', pan, 0), ('tilt', tilt, 20)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= 180:
             raise ValueError('Camera %s must be within %d..180 degrees' % (name, minimum))
 

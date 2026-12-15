@@ -388,6 +388,11 @@ class Hardware:
             self.brake("pulse_finished")
             self.emit("motor_stop", kind=kind, duration_actual_seconds=round(elapsed, 6), angle_requested_deg=angle)
         self.wait(0.1)
+        return elapsed
+
+    def reverse_step(self, seconds):
+        left, right = self.forward_pwm()
+        return self.pulse("reverse", seconds, left, (0, 1, 0, 1), right_speed=right)
 
     def forward(self, seconds, slow=False):
         speed = self.config.slow_speed if slow else self.config.move_speed

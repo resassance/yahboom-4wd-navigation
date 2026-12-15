@@ -83,8 +83,8 @@ def serve(config, response):
                 request.unlink()
                 frames, metadata = capture_frames(config, camera)
                 write_capture(response, frames, metadata)
-            else:
-                read_frame(camera)
+            elif not camera.grab():
+                raise RuntimeError('Camera stream stopped while waiting for capture')
     finally:
         camera.release()
 

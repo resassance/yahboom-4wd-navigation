@@ -258,6 +258,10 @@ def choose_turn(scan, config, excluded_sides=(), preferred_sides=()):
     clear, rotation = rotation_clearance(scan, config)
     if not clear:
         return None, {"reason": "rotation_clearance_or_measurement", "rotation": rotation}
+    return choose_probe_side(scan, config, excluded_sides, preferred_sides)
+
+
+def choose_probe_side(scan, config, excluded_sides=(), preferred_sides=()):
     angle = maneuver_angle(config)
     if angle < 10:
         return None, {"reason": "servo_view_too_narrow_for_probe"}
@@ -399,6 +403,8 @@ class Navigator:
         self.heading_known = self.heading_known and not heading_uncertain
         self.hardware.brake(reason)
         self.update_progress()
+        if self.ir_assist and previous_phase in ("trajectory_cross", "trajectory_rollback"):
+            return self.halt("cross_motion_interrupted")
         if previous_phase.startswith("trajectory_"):
             return self.trajectory.wait(previous_phase, "heading_unknown" if not self.heading_known else reason)
         if self.heading_known and self.phase == "bypass":
@@ -424,13 +430,19 @@ class Navigator:
             self.path.range_anchor = None
         return result
 
+    def turn_command(self, angle):
+        command_for_45 = self.config.auto_left_command_for_45_deg if angle < 0 else self.config.auto_right_command_for_45_deg
+        return angle * command_for_45 / 45
+
     def guarded_turn(self, angle, scan, state):
         clear, details = rotation_clearance(scan, self.config)
-        command_for_45 = self.config.auto_left_command_for_45_deg if angle < 0 else self.config.auto_right_command_for_45_deg
-        command = angle * command_for_45 / 45
-        self.emit("rotation_check", clear=clear, angle_command_deg=command, heading_step_deg=angle, **self.motion_details(), **details)
+        self.emit("rotation_check", clear=clear, angle_command_deg=self.turn_command(angle), heading_step_deg=angle, **self.motion_details(), **details)
         if not clear:
             return self.wait_for_path("rotation_space_blocked", scan)
+        return self.perform_turn(angle, state)
+
+    def perform_turn(self, angle, state):
+        command = self.turn_command(angle)
         self.hardware.brake("before_turn")
         self.transition(state, angle_deg=angle)
         self.update_progress()
@@ -473,6 +485,12 @@ class Navigator:
         self.phase = "escape"
         self.emit("route_selected", target_heading_deg=heading, **self.motion_details())
         if abs(heading - self.heading) > 0.01:
+            first_turn = self.ir_assist and self.segment_number == 0 and self.heading == 0
+            if first_turn:
+                if maneuver_angle(self.config) != 45:
+                    return self.halt("ir_probe_requires_45_degree_step")
+                self.phase = "escape_ir_check"
+                return self.perform_turn(self.escape_sign * 45, "turning_out")
             return self.turn_towards(heading, scan, "turning_out")
         return self.align_side(scan)
 
@@ -503,27 +521,34 @@ class Navigator:
                 self.block_route(0, details["reason"])
             if self.return_attempts >= self.config.max_return_attempts:
                 return self.halt("return_attempt_limit")
-            free_sides = self.hardware.available_turn_sides() if self.ir_turn_guard or self.ir_assist else {"left", "right"}
+            free_sides = self.hardware.available_turn_sides() if self.ir_turn_guard else {"left", "right"}
             allowed_sides = free_sides if self.ir_turn_guard else {"left", "right"}
-            preferred_sides = free_sides if self.ir_assist else ()
+            preferred_sides = ()
             if inspection and not self.ir_assist:
                 preferred_sides = self.camera_preference(scan, inspection)
             geometry = self.obstacle_geometry
-            if geometry and geometry.get("bounded") and self.geometry_runtime == self.hardware.forward_runtime_seconds() and (not self.ir_assist or len(free_sides) != 1):
+            if geometry and geometry.get("bounded") and self.geometry_runtime == self.hardware.forward_runtime_seconds() and not self.ir_assist:
                 needed = geometry["required_lateral_cm"]
                 best = min(needed.values())
                 preferred_sides = {side for side, distance in needed.items() if distance <= best + self.config.clearance_margin_cm}
                 self.emit("geometry_route_hint", preferred_sides=sorted(preferred_sides), required_lateral_cm=needed)
-            if self.ir_turn_guard or self.ir_assist:
-                self.emit("turn_ir_choice", mode="advisory" if self.ir_assist else "guard", allowed_sides=sorted(allowed_sides), preferred_sides=sorted(preferred_sides))
+            if self.ir_turn_guard:
+                self.emit("turn_ir_choice", mode="guard", allowed_sides=sorted(allowed_sides), preferred_sides=sorted(preferred_sides))
             previous_side = "right" if self.bypass_heading > 0 else "left"
             if self.bypass_heading in (-90, 90) and self.bypass_heading not in self.blocked_routes and previous_side in allowed_sides:
                 return self.select_side(self.bypass_heading, scan)
             excluded = ["right" if heading > 0 else "left" for heading in self.blocked_routes if heading != 0]
             excluded += sorted({"left", "right"} - allowed_sides)
-            angle, details = choose_turn(scan, self.config, excluded, preferred_sides=preferred_sides)
+            first_probe = self.ir_assist and self.segment_number == 0
+            choose = choose_probe_side if first_probe else choose_turn
+            angle, details = choose(scan, self.config, excluded, preferred_sides=preferred_sides)
+            if first_probe and details["reason"] == "both_escape_directions_blocked":
+                angle = 45
+                details.update(reason="initial_right_ir_probe", side="right", translation_authorized=False)
             self.emit("turn_decision", angle_deg=angle, scan_cm=scan, **details)
             if angle is None:
+                if self.ir_assist and self.segment_number == 0:
+                    return self.halt(details["reason"])
                 for side, score in details.get("scores_cm", {}).items():
                     if score <= self.config.forward_threshold():
                         self.block_route(90 if side == "right" else -90, "escape_direction_unavailable")
@@ -544,6 +569,20 @@ class Navigator:
             return self.select_side(heading, scan)
         self.phase = "recenter"
         return self.turn_towards(0, scan, "returning_to_observation")
+
+    def check_escape_ir(self):
+        side = "right" if self.bypass_heading > 0 else "left"
+        free = self.hardware.available_turn_sides()
+        clear = side in free
+        self.emit("turn_ir_checkpoint", side_checked=side, clear=clear, **self.motion_details())
+        if clear:
+            self.phase = "escape_ir_corridor"
+            return self.perform_turn(self.bypass_heading - self.heading, "turning_further_out")
+        self.block_route(self.bypass_heading, "ir_escape_detected")
+        if -self.bypass_heading in self.blocked_routes:
+            return self.halt("both_ir_routes_rejected")
+        self.phase = "escape_ir_recenter"
+        return self.perform_turn(-self.heading, "returning_to_observation")
 
     def align_side(self, scan):
         target = self.bypass_heading or self.escape_sign * 90
@@ -785,6 +824,21 @@ class Navigator:
             return self.plan_route(self.scan(), classification)
         if self.phase == "bypass":
             return self.advance_bypass()
+        if self.phase == "escape_ir_check":
+            return self.check_escape_ir()
+        if self.phase == "escape_ir_recenter":
+            self.bypass_heading = -self.bypass_heading
+            self.escape_sign = -self.escape_sign
+            self.phase = "escape_ir_check"
+            self.emit("route_selected", target_heading_deg=self.bypass_heading, **self.motion_details())
+            return self.perform_turn(self.escape_sign * 45, "turning_out")
+        if self.phase == "escape_ir_corridor":
+            scan = self.scan()
+            if not scan_valid(scan, self.config):
+                scan = self.scan()
+            clear, details = route_clearance(scan, self.config)
+            self.emit("escape_corridor", scan_cm=scan, clear=clear, **self.motion_details(), **details)
+            return self.begin_bypass(scan) if clear else self.halt(details["reason"])
         if self.phase not in ("escape", "restore_bypass", "probe_return", "replan", "recenter"):
             return self.halt("unknown_navigation_phase")
         scan = self.scan()
