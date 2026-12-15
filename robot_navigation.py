@@ -14,7 +14,6 @@ from navigation import Config, Navigator, ObstacleDetected, classify_infrared, f
 from trajectory import side_wall_distance
 from color_detection import ColorDetector, load_color_config
 from snapshot import SnapshotInspector, load_snapshot_config, valid_distance
-from obstacle_geometry import estimate_occupied_area, refinement_candidates
 from camera_gimbal import CAMERA_PINS, CameraGimbal
 
 
@@ -88,7 +87,6 @@ class Hardware:
         self.last_camera_inspection = None
         self.camera_push_ready = False
         self.camera_push_ready_at = None
-        self.refinement_pending = False
 
     def initialize(self):
         import RPi.GPIO as GPIO
@@ -204,33 +202,8 @@ class Hardware:
         self.last_camera_inspection = result
         self.camera_push_ready = result.get("label") == "permitted" and result.get("push_authorized", False)
         self.camera_push_ready_at = time.monotonic() if self.camera_push_ready else None
-        self.refinement_pending = result.get("label") == "unknown" and result.get("reason") not in (
-            "camera_error", "camera_timeout", "camera_partial", "invalid_fresh_distance"
-        )
         self.emit("obstacle_inspection", **result)
         return result
-
-    def refine_obstacle_scan(self, scan):
-        if not self.refinement_pending:
-            return {"scan": scan, "geometry": None}
-        self.refinement_pending = False
-        result = dict(scan)
-        deadline = time.monotonic() + 8
-        count = 0
-        try:
-            while count < 8 and time.monotonic() < deadline:
-                candidates = refinement_candidates(result, self.config)
-                if not candidates:
-                    break
-                angle = candidates[0]
-                result[angle] = self.measure(angle)
-                count += 1
-        finally:
-            if not self.stop.is_set():
-                self.point(90)
-        geometry = estimate_occupied_area(result, self.config)
-        self.emit("obstacle_geometry", extra_rays=count, geometry=geometry, distances_cm=result)
-        return {"scan": result, "geometry": geometry}
 
     def push_obstacle(self, label, source="ir"):
         if label != "permitted":
@@ -978,7 +951,7 @@ def main(argv=None):
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             old_handlers[sig] = signal.signal(sig, lambda number, frame: request_stop(signal.Signals(number).name))
-        hashes = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in ("robot_navigation.py", "navigation.py", "trajectory.py", "color_detection.py", "snapshot.py", "camera_worker.py", "obstacle_geometry.py", "camera_gimbal.py")}
+        hashes = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in ("robot_navigation.py", "navigation.py", "trajectory.py", "color_detection.py", "snapshot.py", "camera_worker.py", "camera_gimbal.py")}
         log.emit("session_start", mode=args.mode, arguments=vars(args), config=asdict(config), color_config=asdict(color_config) if color_config is not None else None, source_sha256=hashes, python=sys.version, log_directory=str(log.directory))
         (log.directory / "config.json").write_text(json.dumps(asdict(config), indent=2) + "\n", encoding="utf-8")
         if color_config is not None:
