@@ -65,6 +65,7 @@ class Config:
     push_seconds: float = 0.3
 
     return_probe_seconds: float = 1.5
+    return_retry_seconds: float = 1.0
     return_tolerance_seconds: float = 0.03
     return_extra_pulses: int = 0
     drive_speed_cm_s: float = None
@@ -106,6 +107,8 @@ class Config:
                 raise ValueError(f"Configuration must be an integer: {name}")
             if name not in {"sensor_forward_offset_cm", "ir_active_level", "measurement_retries", "left_drive_trim_pwm", "right_drive_trim_pwm", "servo_min_deg", "return_extra_pulses"} and value <= 0:
                 raise ValueError(f"Configuration must be positive: {name}")
+        if not 0.1 <= self.return_retry_seconds <= 10:
+            raise ValueError("Return retry drive must be 0.1..10 seconds")
         if not 0.1 <= self.return_probe_seconds <= 10 or not 0 < self.return_tolerance_seconds <= 0.1:
             raise ValueError("Return probe must be 0.1..10 seconds; tolerance must be 0..0.1 seconds")
         if not 0 <= self.return_extra_pulses <= 3:

@@ -825,9 +825,14 @@ def main(argv=None):
     parser.add_argument("--turn-deg", type=float, default=45.0)
     parser.add_argument("--left-turn-deg", type=float, help="Motor command for a planned 45-degree left step in auto (magnitude 30..60)")
     parser.add_argument("--right-turn-deg", type=float, help="Motor command for a planned 45-degree right step in auto (30..60)")
+    parser.add_argument("--bypass-segment-seconds", type=float, help="Lateral drive in auto (0.1..10 s)")
+    parser.add_argument("--return-probe-seconds", type=float, help="Drive along obstacle in auto (0.1..10 s)")
+    parser.add_argument("--return-retry-seconds", type=float, help="Drive before retry with IR assist (0.1..10 s)")
     parser.add_argument("--return-extra-pulses", type=int, help="Extra transverse return pulses in auto (0..3)")
-    parser.add_argument("--drive-seconds", type=float, default=0.5)
-    parser.add_argument("--max-seconds", type=float, default=30.0)
+    parser.add_argument("--drive-seconds", type=float, default=0.5, help="Drive duration in seconds (0 < duration <= 10, default: 0.5)")
+    parser.add_argument("--left-drive-trim-pwm", type=float, help="Left drive PWM offset in auto or drive (-10..10)")
+    parser.add_argument("--right-drive-trim-pwm", type=float, help="Right drive PWM offset in auto or drive (-10..10)")
+    parser.add_argument("--max-seconds", type=float, help="Time limit in seconds (auto: 120, other modes: 30)")
     parser.add_argument("--obstacle-mode", choices=("bypass", "ir", "camera"), default="bypass")
     parser.add_argument("--ir-assist", action="store_true")
     parser.add_argument("--ir-turn-guard", action="store_true")
@@ -850,6 +855,8 @@ def main(argv=None):
     parser.add_argument("--camera-pan", type=float)
     parser.add_argument("--camera-tilt", type=float)
     args = parser.parse_args(argv)
+    if args.max_seconds is None:
+        args.max_seconds = 120.0 if args.mode == "auto" else 30.0
     camera_mode = args.mode in ("snapshot", "inspect", "camera-pose") or (args.mode == "auto" and args.obstacle_mode == "camera")
     angles_requested = args.camera_pan is not None or args.camera_tilt is not None
     position_camera = args.mode == "camera-pose" or args.position_camera or (
@@ -873,17 +880,26 @@ def main(argv=None):
         parser.error("Camera angles require camera-pose, inspect, auto camera, or snapshot --position-camera")
     if args.mode == "camera-pose" and (args.save_snapshots or args.camera_device is not None or args.camera_backend is not None or args.confirm_camera_alignment):
         parser.error("camera-pose only positions servos; use snapshot --position-camera to capture images")
-    if args.cycles <= 0 or not 0 < args.max_seconds <= 600 or not 0 < abs(args.turn_deg) <= 90 or not 0 < args.drive_seconds <= 2:
-        parser.error("Use positive cycles, duration 0..600s, turn 0..90 degrees, drive 0..2s")
-    auto_overrides = {}
+    if args.cycles <= 0 or not 0 < args.max_seconds <= 600 or not 0 < abs(args.turn_deg) <= 90 or not 0 < args.drive_seconds <= 10:
+        parser.error("Use positive cycles, duration 0..600s, turn 0..90 degrees, drive 0..10s")
+    overrides = {}
     if args.left_turn_deg is not None:
-        auto_overrides["auto_left_command_for_45_deg"] = abs(args.left_turn_deg)
+        overrides["auto_left_command_for_45_deg"] = abs(args.left_turn_deg)
     if args.right_turn_deg is not None:
-        auto_overrides["auto_right_command_for_45_deg"] = args.right_turn_deg
+        overrides["auto_right_command_for_45_deg"] = args.right_turn_deg
     if args.return_extra_pulses is not None:
-        auto_overrides["return_extra_pulses"] = args.return_extra_pulses
-    if auto_overrides and args.mode != "auto":
-        parser.error("--left-turn-deg, --right-turn-deg and --return-extra-pulses require --mode auto")
+        overrides["return_extra_pulses"] = args.return_extra_pulses
+    for name in ("bypass_segment_seconds", "return_probe_seconds", "return_retry_seconds"):
+        if getattr(args, name) is not None:
+            overrides[name] = getattr(args, name)
+    if overrides and args.mode != "auto":
+        parser.error("Turn calibration, bypass and return overrides require --mode auto")
+    for name in ("left_drive_trim_pwm", "right_drive_trim_pwm"):
+        value = getattr(args, name)
+        if value is not None:
+            if args.mode not in ("auto", "drive"):
+                parser.error("Drive PWM offsets require --mode auto or drive")
+            overrides[name] = value
     if (args.ir_turn_guard or args.ir_assist) and args.mode not in ("auto", "turn"):
         parser.error("IR turn options are available only in auto and turn modes")
     if args.ir_assist and (args.ir_turn_guard or args.use_ir):
@@ -898,9 +914,9 @@ def main(argv=None):
         parser.error("Color mode does not initialize GPIO; --use-ir is unavailable")
     try:
         config = Config() if args.mode in ("color", "snapshot", "camera-pose") else load_config(args.config, args.mode in ("auto", "plan", "inspect"))
-        if auto_overrides:
-            config = replace(config, **auto_overrides)
-            config.validate(require_geometry=True)
+        if overrides:
+            config = replace(config, **overrides)
+            config.validate(require_geometry=args.mode == "auto")
         color_config = load_color_config(args.color_config) if args.mode == "color" or camera_mode else None
         snapshot_config = load_snapshot_config(args.snapshot_config) if camera_mode else None
         if snapshot_config is not None:

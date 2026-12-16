@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+
+from robot_navigation import Hardware, load_config
 
 from navigation import Config, Navigator
 
@@ -65,10 +68,10 @@ class FakeHardware:
 
 
 class NavigationTests(unittest.TestCase):
-    def make_nav(self, hardware, mode="bypass", assist=False):
+    def make_nav(self, hardware, mode="bypass", assist=False, config=None):
         self.events = []
         nav = Navigator(
-            Config(sensor_forward_offset_cm=11, auto_left_command_for_45_deg=40,
+            config or Config(sensor_forward_offset_cm=11, auto_left_command_for_45_deg=40,
                    auto_right_command_for_45_deg=46, bypass_segment_seconds=1.15,
                    return_probe_seconds=2, return_extra_pulses=3),
             hardware, lambda event, **details: self.events.append(event),
@@ -127,6 +130,82 @@ class NavigationTests(unittest.TestCase):
         self.assertAlmostEqual(hardware.runtime, 4.60)
         self.assertEqual(self.events.count("path_memory_start"), 1)
         self.assertEqual(self.events.count("path_return_complete"), 1)
+
+    def test_field_profile_turns_and_drive_trim(self):
+        config = load_config(Path(__file__).with_name("robot_config.json"), auto=True)
+        drive = Hardware(config, lambda *args, **kwargs: None, None)
+        drive.set_maneuver_mode(True)
+        self.assertEqual(drive.forward_pwm(), (18, 10))
+        drive.set_maneuver_mode(False)
+        drive.monitored_distance = 100
+        self.assertEqual(drive.forward_pwm(), (28, 20))
+        hardware = FakeHardware(fronts=(9,), scans=(CLOSE,), sides=({"left"}, {"left"}))
+        nav = Navigator(config, hardware, lambda *args, **kwargs: None,
+                        obstacle_mode="bypass", ir_assist=True)
+        for _ in range(4):
+            self.assertTrue(nav.tick())
+        self.assertEqual(hardware.commands,
+                         [("turn", 46), ("turn", -42), ("turn", -42), ("turn", -42)])
+
+    def test_ir_before_cross_retraces_turns_and_retries(self):
+        for sign, free, command in ((1, {"right"}, 46), (-1, {"left"}, -42)):
+            for phase in ("trajectory_align", "trajectory_cross"):
+                with self.subTest(sign=sign, phase=phase):
+                    hw = FakeHardware(fronts=(), scans=(), sides=[free] * 4)
+                    config = load_config(Path(__file__).with_name("robot_config.json"), auto=True)
+                    nav = self.make_nav(hw, assist=True, config=config)
+                    nav.path.begin(0)
+                    nav.path.lateral_seconds = sign * 1.5
+                    nav.path.lateral_target_seconds = -sign * 0.3
+                    nav.phase = phase
+                    nav.heading = -90 * sign
+                    nav.return_attempts = 1
+                    for _ in range(4):
+                        self.assertTrue(nav.tick())
+                    self.assertEqual(hw.commands, [("turn", command)] * 2)
+                    self.assertEqual(nav.phase, "trajectory_follow")
+                    self.assertEqual(nav.return_attempts, 2)
+                    self.assertAlmostEqual(nav.path.lateral_error_seconds, sign * 1.8)
+                    self.assertNotIn("return_rollback_start", self.events)
+                    self.finish_encounter(nav)
+                    self.assertAlmostEqual(hw.runtime, 1.0 + 1.8)
+                    self.assertIn("path_return_complete", self.events)
+
+    def test_back_out_checks_each_turn(self):
+        for sides, scans, steps in (([set()] * 3, (), 0),
+                                    ([{"right"}] * 3 + [set()], (), 1),
+                                    ([{"right"}] * 4, (OPEN, OPEN, CLOSE), 1)):
+            hw = FakeHardware(fronts=(), scans=scans, sides=sides)
+            nav = self.make_nav(hw, assist=True)
+            nav.heading = -90
+            nav.phase = "trajectory_align"
+            nav.path.begin(0)
+            nav.path.lateral_seconds = 1.5
+            for _ in range(steps + 1):
+                self.assertTrue(nav.tick())
+            self.assertFalse(nav.tick())
+            self.assertEqual(hw.commands, [("turn", 46)] * steps)
+
+    def test_back_out_does_not_drive_into_blocked_route_or_exceed_limit(self):
+        for scan, exhausted in ((CLOSE, False), (OPEN, True)):
+            hw = FakeHardware(scans=(scan,))
+            nav = self.make_nav(hw, assist=True)
+            nav.phase = "trajectory_back_out"
+            nav.path.begin(0)
+            nav.path.lateral_seconds = 1.5
+            nav.return_attempts = nav.config.max_return_attempts if exhausted else 1
+            self.assertFalse(nav.tick())
+            self.assertEqual(hw.commands, [])
+
+    def test_ir_after_cross_step_still_requires_rollback(self):
+        hw = FakeHardware(sides=[{"right"}] * 2)
+        nav = self.make_nav(hw, assist=True)
+        nav.heading = -90
+        nav.phase = "trajectory_cross"
+        nav.trajectory.cross_pulses.append(0.1)
+        self.assertTrue(nav.tick())
+        self.assertEqual(nav.phase, "trajectory_rollback")
+        self.assertIn("return_rollback_start", self.events)
 
     def test_existing_ir_probe_and_fallback_are_preserved(self):
         hardware = FakeHardware(fronts=(9,), scans=(CLOSE,), sides=({"left"}, {"left"}))

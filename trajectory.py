@@ -150,6 +150,7 @@ class TrajectoryReturn:
     def __init__(self, navigator):
         self.nav = navigator
         self.follow_started = 0.0
+        self.follow_seconds = navigator.config.return_probe_seconds
         self.observed_runtime = 0.0
         self.follow_observation_seconds = navigator.config.bypass_observation_seconds
         self.pending_phase = None
@@ -168,11 +169,12 @@ class TrajectoryReturn:
             if extra:
                 n.path.lateral_target_seconds = -math.copysign(extra, n.path.lateral_seconds)
         self.cross_pulses.clear()
+        self.follow_seconds = n.config.return_retry_seconds if retry and n.ir_assist else n.config.return_probe_seconds
         self.follow_started = n.hardware.forward_runtime_seconds()
         self.observed_runtime = self.follow_started
         self.follow_observation_seconds = n.observation_interval_for(scan)
         n.phase = "trajectory_follow" if abs(n.path.lateral_error_seconds) > n.config.return_tolerance_seconds else "trajectory_restore"
-        n.emit("trajectory_return_start", return_attempt=n.return_attempts,
+        n.emit("trajectory_return_start", return_attempt=n.return_attempts, follow_seconds=self.follow_seconds,
                observation_seconds=self.follow_observation_seconds, **n.path.details())
         return True
 
@@ -226,6 +228,10 @@ class TrajectoryReturn:
     def cancel_cross(self, reason, blocked):
         n = self.nav
         n.hardware.brake(reason)
+        if not self.cross_pulses and reason == "cross_ir_blocked":
+            n.phase = "trajectory_back_out"
+            n.emit("return_before_cross_blocked", heading_deg=n.heading, blocked=sorted(blocked), **n.path.details())
+            return True
         self.rollback_free = {"left", "right"} - blocked
         n.phase = "trajectory_rollback"
         n.emit("return_rollback_start", reason=reason, blocked=sorted(blocked),
@@ -275,7 +281,7 @@ class TrajectoryReturn:
             if abs(n.heading) > 0.01:
                 return self.wait("trajectory_back_out", "unexpected_follow_heading")
             runtime = n.hardware.forward_runtime_seconds()
-            if runtime - self.follow_started >= n.config.return_probe_seconds - 1e-6:
+            if runtime - self.follow_started >= self.follow_seconds - 1e-6:
                 n.hardware.brake("trajectory_inward_probe")
                 n.update_progress()
                 n.phase = "trajectory_align"
@@ -292,7 +298,7 @@ class TrajectoryReturn:
             if front is None or front <= n.config.forward_threshold():
                 return self.wait("trajectory_align", "invalid_front_measurement" if front is None else "trajectory_front_obstacle")
             runtime = n.hardware.forward_runtime_seconds()
-            until_probe = self.follow_started + n.config.return_probe_seconds - runtime
+            until_probe = self.follow_started + self.follow_seconds - runtime
             until_scan = self.observed_runtime + self.follow_observation_seconds - runtime
             n.hardware.advance(min(n.config.forward_interval(front), max(1e-6, min(until_probe, until_scan))))
             return True
@@ -402,6 +408,10 @@ class TrajectoryReturn:
                         return n.halt("restore_ir_blocked")
                 return self.turn(0, scan, phase)
             if phase == "trajectory_back_out":
+                if n.ir_assist:
+                    clear, details = route_clearance(scan, n.config)
+                    if not clear:
+                        return n.halt(details["reason"])
                 return self.start(scan, retry=True)
             clear, details = route_clearance(scan, n.config, n.config.resume_distance_cm)
             if not clear:
