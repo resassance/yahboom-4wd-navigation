@@ -65,6 +65,7 @@ class Config:
     push_seconds: float = 0.3
 
     return_probe_seconds: float = 1.5
+    return_retry_seconds: float = 1.0
     return_tolerance_seconds: float = 0.03
     return_extra_pulses: int = 0
     drive_speed_cm_s: float = None
@@ -106,6 +107,8 @@ class Config:
                 raise ValueError(f"Configuration must be an integer: {name}")
             if name not in {"sensor_forward_offset_cm", "ir_active_level", "measurement_retries", "left_drive_trim_pwm", "right_drive_trim_pwm", "servo_min_deg", "return_extra_pulses"} and value <= 0:
                 raise ValueError(f"Configuration must be positive: {name}")
+        if not 0.1 <= self.return_retry_seconds <= 10:
+            raise ValueError("Return retry drive must be 0.1..10 seconds")
         if not 0.1 <= self.return_probe_seconds <= 10 or not 0 < self.return_tolerance_seconds <= 0.1:
             raise ValueError("Return probe must be 0.1..10 seconds; tolerance must be 0..0.1 seconds")
         if not 0 <= self.return_extra_pulses <= 3:
@@ -254,14 +257,14 @@ def route_clearance(scan, config, distance=None):
     return clear, {"reason": "corridor_clear" if clear else "robot_width_corridor_blocked", "distance_required_cm": distance, "half_width_with_margin_cm": half_width, "blocking_rays": blocked}
 
 
-def choose_turn(scan, config, excluded_sides=(), preferred_sides=()):
+def choose_turn(scan, config, excluded_sides=()):
     clear, rotation = rotation_clearance(scan, config)
     if not clear:
         return None, {"reason": "rotation_clearance_or_measurement", "rotation": rotation}
-    return choose_probe_side(scan, config, excluded_sides, preferred_sides)
+    return choose_probe_side(scan, config, excluded_sides)
 
 
-def choose_probe_side(scan, config, excluded_sides=(), preferred_sides=()):
+def choose_probe_side(scan, config, excluded_sides=()):
     angle = maneuver_angle(config)
     if angle < 10:
         return None, {"reason": "servo_view_too_narrow_for_probe"}
@@ -270,9 +273,8 @@ def choose_probe_side(scan, config, excluded_sides=(), preferred_sides=()):
     allowed = {side: score for side, score in scores.items() if score > threshold and side not in excluded_sides}
     if not allowed:
         return None, {"reason": "both_escape_directions_blocked", "scores_cm": scores, "threshold_cm": threshold}
-    candidates = {side: score for side, score in allowed.items() if side in preferred_sides} or allowed
-    best = max(candidates.values())
-    side = "right" if "right" in candidates and candidates["right"] >= best - config.clearance_margin_cm else max(candidates, key=candidates.get)
+    best = max(allowed.values())
+    side = "right" if "right" in allowed and allowed["right"] >= best - config.clearance_margin_cm else max(allowed, key=allowed.get)
     turn = angle if side == "right" else -angle
     return turn, {"reason": "escape_probe_then_rescan", "side": side, "scores_cm": scores, "threshold_cm": threshold, "actual_turn_deg": angle, "translation_authorized": False}
 
@@ -317,8 +319,6 @@ class Navigator:
         self.push_attempted = False
         self.inspection_attempted = False
         self.inspection_clear_runtime = None
-        self.obstacle_geometry = None
-        self.geometry_runtime = None
         self.bypass_target_seconds = config.bypass_segment_seconds
         self.ir_turn_guard = ir_turn_guard
         self.ir_assist = ir_assist
@@ -415,12 +415,6 @@ class Navigator:
         self.hardware.brake("bypass_observation")
         self.update_progress()
         result = self.hardware.scan(scan_angles(self.config))
-        if self.obstacle_mode == "camera":
-            refined = self.hardware.refine_obstacle_scan(result)
-            result = refined["scan"]
-            if refined["geometry"] is not None and abs(self.heading) < 0.01:
-                self.obstacle_geometry = refined["geometry"]
-                self.geometry_runtime = self.hardware.forward_runtime_seconds()
         self.last_front_distance = result.get(90)
         self.refresh_routes()
         if scan_valid(result, self.config):
@@ -468,8 +462,6 @@ class Navigator:
             self.push_attempted = False
         self.inspection_attempted = False
         self.inspection_clear_runtime = None
-        self.obstacle_geometry = None
-        self.geometry_runtime = None
         self.hardware.set_maneuver_mode(False)
         self.phase = "cruise"
         self.segment_started_runtime = None
@@ -494,22 +486,7 @@ class Navigator:
             return self.turn_towards(heading, scan, "turning_out")
         return self.align_side(scan)
 
-    def camera_preference(self, scan, inspection):
-        side = inspection.get("edge_side")
-        if inspection.get("source") != "camera" or inspection.get("label") != "dangerous" or side not in ("left", "right"):
-            return ()
-        distance = inspection.get("distance_after_cm")
-        tolerance = inspection.get("distance_tolerance_cm")
-        if distance is None or tolerance is None or abs(scan[90] - distance) > tolerance:
-            return ()
-        sign = 1 if side == "left" else -1
-        ranges = [value for angle, value in scan.items() if sign * (angle - 90) >= maneuver_angle(self.config)]
-        if not ranges or min(ranges) < self.config.resume_distance_cm:
-            return ()
-        self.emit("camera_route_hint", preferred_side=side, side_range_cm=min(ranges))
-        return (side,)
-
-    def plan_route(self, scan, inspection=None):
+    def plan_route(self, scan):
         self.refresh_routes()
         if not scan_valid(scan, self.config):
             return self.wait_for_path("invalid_navigation_scan")
@@ -523,17 +500,8 @@ class Navigator:
                 return self.halt("return_attempt_limit")
             free_sides = self.hardware.available_turn_sides() if self.ir_turn_guard else {"left", "right"}
             allowed_sides = free_sides if self.ir_turn_guard else {"left", "right"}
-            preferred_sides = ()
-            if inspection and not self.ir_assist:
-                preferred_sides = self.camera_preference(scan, inspection)
-            geometry = self.obstacle_geometry
-            if geometry and geometry.get("bounded") and self.geometry_runtime == self.hardware.forward_runtime_seconds() and not self.ir_assist:
-                needed = geometry["required_lateral_cm"]
-                best = min(needed.values())
-                preferred_sides = {side for side, distance in needed.items() if distance <= best + self.config.clearance_margin_cm}
-                self.emit("geometry_route_hint", preferred_sides=sorted(preferred_sides), required_lateral_cm=needed)
             if self.ir_turn_guard:
-                self.emit("turn_ir_choice", mode="guard", allowed_sides=sorted(allowed_sides), preferred_sides=sorted(preferred_sides))
+                self.emit("turn_ir_choice", mode="guard", allowed_sides=sorted(allowed_sides))
             previous_side = "right" if self.bypass_heading > 0 else "left"
             if self.bypass_heading in (-90, 90) and self.bypass_heading not in self.blocked_routes and previous_side in allowed_sides:
                 return self.select_side(self.bypass_heading, scan)
@@ -541,7 +509,7 @@ class Navigator:
             excluded += sorted({"left", "right"} - allowed_sides)
             first_probe = self.ir_assist and self.segment_number == 0
             choose = choose_probe_side if first_probe else choose_turn
-            angle, details = choose(scan, self.config, excluded, preferred_sides=preferred_sides)
+            angle, details = choose(scan, self.config, excluded)
             if first_probe and details["reason"] == "both_escape_directions_blocked":
                 angle = 45
                 details.update(reason="initial_right_ir_probe", side="right", translation_authorized=False)
@@ -627,10 +595,6 @@ class Navigator:
         self.phase = "bypass"
         self.bypass_heading = self.heading
         self.bypass_target_seconds = self.config.bypass_segment_seconds
-        if self.segment_number == 0 and self.obstacle_geometry and self.obstacle_geometry.get("bounded") and self.config.drive_speed_cm_s is not None and self.geometry_runtime == self.hardware.forward_runtime_seconds():
-            side = "right" if self.heading > 0 else "left"
-            estimated = self.obstacle_geometry["required_lateral_cm"][side] / self.config.drive_speed_cm_s
-            self.bypass_target_seconds = min(10, max(self.bypass_target_seconds, estimated))
         self.observation_interval = min(self.observation_interval, self.bypass_target_seconds)
         self.segment_number += 1
         self.segment_started_runtime = self.hardware.forward_runtime_seconds()
@@ -719,6 +683,14 @@ class Navigator:
         scan = self.scan()
         if not scan_valid(scan, self.config):
             return self.wait_for_path("invalid_navigation_scan")
+        if not self.path.active and abs(self.heading) < 0.01:
+            # A stopped cruise has no bypass to resume. Enter through the same
+            # obstacle handling as a normal front detection, or check ahead again.
+            clear, _ = route_clearance(scan, self.config, self.config.resume_distance_cm)
+            if clear and 0 not in self.blocked_routes:
+                self.phase = "cruise"
+                return True
+            return self.start_obstacle(front_obstacle=scan[90] <= self.config.forward_threshold())
         margin = max(1.0, self.config.clearance_margin_cm)
         if self.waiting_reference is None or self.waiting_heading != self.heading:
             self.waiting_reference = dict(scan)
@@ -735,6 +707,54 @@ class Navigator:
         else:
             self.waiting_candidate = None
         return self.plan_route(scan)
+
+    def start_obstacle(self, *, front_obstacle=True):
+        self.hardware.brake("front_obstacle")
+        self.update_progress()
+        self.bypass_steps = 0
+        self.return_attempts = 0
+        self.segment_number = 0
+        self.segment_started_runtime = None
+        self.segment_drive_seconds = 0.0
+        self.bypass_drive_seconds = 0.0
+        self.bypass_heading = 0.0
+        self.escape_sign = 0
+        if front_obstacle and self.obstacle_mode == "camera":
+            if self.inspection_attempted:
+                classification = {"label": "unknown", "source": "camera", "push_authorized": False, "reason": "already_inspected"}
+            else:
+                self.inspection_attempted = True
+                self.inspection_clear_runtime = None
+                classification = self.hardware.inspect_obstacle()
+            if classification.get("distance_valid") is False:
+                self.hardware.set_maneuver_mode(True)
+                self.path.begin(self.hardware.forward_runtime_seconds())
+                self.block_route(0, "invalid_inspection_distance")
+                return self.wait_for_path("invalid_inspection_distance")
+        elif front_obstacle and self.obstacle_mode == "ir":
+            classification = self.hardware.classify_obstacle()
+        else:
+            classification = {"label": "unknown", "stable_samples": 0, "reason": "bypass_mode" if front_obstacle else "corridor_not_clear"}
+        action = "push" if classification["label"] == "permitted" and classification.get("push_authorized", True) and not self.push_attempted else "bypass"
+        self.emit("obstacle_action", action=action, push_attempted=self.push_attempted, **classification)
+        if action == "push":
+            self.push_attempted = True
+            reason = self.hardware.push_obstacle(classification["label"], source="camera") if classification.get("source") == "camera" else self.hardware.push_obstacle(classification["label"])
+            scan = self.scan()
+            clear, details = route_clearance(scan, self.config, self.config.resume_distance_cm)
+            self.emit("push_assessment", clear=clear, push_stop_reason=reason, scan_cm=scan, **details)
+            if reason == "invalid_distance":
+                return self.wait_for_path("invalid_push_measurement", scan)
+            if clear:
+                self.phase = "cruise"
+                self.transition("forward", reason="corridor_clear_after_push")
+                return True
+        self.hardware.set_maneuver_mode(True)
+        self.path.begin(self.hardware.forward_runtime_seconds())
+        self.block_route(0, "front_obstacle")
+        self.phase = "replan"
+        self.transition("scanning")
+        return self.plan_route(self.scan())
 
     def tick(self):
         self.update_progress()
@@ -770,58 +790,13 @@ class Navigator:
                 elif runtime - self.inspection_clear_runtime >= self.config.min_return_progress_seconds:
                     self.inspection_attempted = False
                     self.inspection_clear_runtime = None
-                    self.obstacle_geometry = None
-                    self.geometry_runtime = None
             if front is None:
                 return self.wait_for_path("invalid_front_measurement")
             if front > self.config.forward_threshold():
                 self.transition("forward")
                 self.hardware.advance(self.config.forward_interval(front))
                 return True
-            self.hardware.brake("front_obstacle")
-            self.update_progress()
-            self.bypass_steps = 0
-            self.return_attempts = 0
-            self.segment_number = 0
-            self.segment_started_runtime = None
-            self.segment_drive_seconds = 0.0
-            self.bypass_drive_seconds = 0.0
-            self.bypass_heading = 0.0
-            self.escape_sign = 0
-            if self.obstacle_mode == "camera":
-                if self.inspection_attempted:
-                    classification = {"label": "unknown", "source": "camera", "push_authorized": False, "reason": "already_inspected"}
-                else:
-                    self.inspection_attempted = True
-                    self.inspection_clear_runtime = None
-                    classification = self.hardware.inspect_obstacle()
-                if classification.get("distance_valid") is False:
-                    self.hardware.set_maneuver_mode(True)
-                    self.path.begin(self.hardware.forward_runtime_seconds())
-                    self.block_route(0, "invalid_inspection_distance")
-                    return self.wait_for_path("invalid_inspection_distance")
-            else:
-                classification = self.hardware.classify_obstacle() if self.obstacle_mode == "ir" else {"label": "unknown", "stable_samples": 0, "reason": "bypass_mode"}
-            action = "push" if classification["label"] == "permitted" and classification.get("push_authorized", True) and not self.push_attempted else "bypass"
-            self.emit("obstacle_action", action=action, push_attempted=self.push_attempted, **classification)
-            if action == "push":
-                self.push_attempted = True
-                reason = self.hardware.push_obstacle(classification["label"], source="camera") if classification.get("source") == "camera" else self.hardware.push_obstacle(classification["label"])
-                scan = self.scan()
-                clear, details = route_clearance(scan, self.config, self.config.resume_distance_cm)
-                self.emit("push_assessment", clear=clear, push_stop_reason=reason, scan_cm=scan, **details)
-                if reason == "invalid_distance":
-                    return self.wait_for_path("invalid_push_measurement", scan)
-                if clear:
-                    self.phase = "cruise"
-                    self.transition("forward", reason="corridor_clear_after_push")
-                    return True
-            self.hardware.set_maneuver_mode(True)
-            self.path.begin(self.hardware.forward_runtime_seconds())
-            self.block_route(0, "front_obstacle")
-            self.phase = "replan"
-            self.transition("scanning")
-            return self.plan_route(self.scan(), classification)
+            return self.start_obstacle()
         if self.phase == "bypass":
             return self.advance_bypass()
         if self.phase == "escape_ir_check":
